@@ -1,0 +1,614 @@
+const mineflayer = require('mineflayer')
+const readline = require('readline')
+const express = require('express')
+const http = require('http')
+const { Server } = require('socket.io')
+
+const botOptions = {
+  host: 'craftmc.pl',
+  port: 25565,
+  username: 'TheBill89',
+  auth: 'offline',
+  version: '1.21.8',
+  clientBrand: 'vanilla'
+}
+
+let bot = null
+let isProcessing = false
+let reconnectTimer = null
+let reconnecting = false
+let waitingForTasksGui = false
+let taskSelectMode = false
+let lastTasks = []
+let refreshTasksTimer = null
+let currentGuiItems = []
+
+// Status systemu kopania pozycyjnego
+let isSpinning = false
+let currentBlockIndex = 0
+let isMiningBlock = false
+
+const RECONNECT_DELAY = 10000
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  output: process.stdout
+})
+
+const app = express()
+const server = http.createServer(app)
+const io = new Server(server)
+
+function cleanText(text) {
+  if (!text) return ''
+  return String(text).replace(/§./g, '').trim()
+}
+
+function safeStringify(obj) {
+  try {
+    return JSON.stringify(obj, (_, value) =>
+      typeof value === 'bigint' ? value.toString() : value
+    ).toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+function readMinecraftText(value) {
+  if (!value) return ''
+  try {
+    if (typeof value === 'string') {
+      const parsed = JSON.parse(value)
+      return readMinecraftText(parsed)
+    }
+    if (typeof value === 'object') {
+      let result = ''
+      if (typeof value.text === 'string') result += value.text
+      if (typeof value.translate === 'string') result += value.translate
+      if (Array.isArray(value.extra)) {
+        result += value.extra.map(readMinecraftText).join('')
+      }
+      return result
+    }
+    return String(value)
+  } catch {
+    return String(value || '')
+  }
+}
+
+function getItemDisplayName(item) {
+  if (!item) return ''
+  try {
+    if (item.nbt?.value?.display?.value?.Name?.value) {
+      const raw = item.nbt.value.display.value.Name.value
+      const name = cleanText(readMinecraftText(raw))
+      if (name) return name
+    }
+  } catch {}
+  return cleanText(item.displayName || item.name || '')
+}
+
+function hasEnchantGlint(item) {
+  if (!item) return false
+  const data = safeStringify({
+    nbt: item.nbt,
+    components: item.components,
+    componentMap: item.componentMap,
+    raw: item
+  })
+  return (
+    data.includes('"enchantment_glint_override":true') ||
+    data.includes('"minecraft:enchantment_glint_override":true') ||
+    data.includes('enchantment_glint_override') && data.includes('true')
+  )
+}
+
+function isNavigationItem(item) {
+  if (!item) return false
+  const itemName = item.name || ''
+  const displayName = getItemDisplayName(item).toLowerCase()
+  return (
+    itemName === 'arrow' ||
+    itemName === 'tipped_arrow' ||
+    itemName === 'spectral_arrow' ||
+    displayName.includes('następna') ||
+    displayName.includes('nastepna') ||
+    displayName.includes('poprzednia') ||
+    displayName.includes('strona')
+  )
+}
+
+function isTaskItem(item) {
+  if (!item) return false
+  const ignored = [
+    'gray_stained_glass_pane',
+    'black_stained_glass_pane',
+    'white_stained_glass_pane',
+    'light_gray_stained_glass_pane',
+    'red_stained_glass_pane',
+    'barrier',
+    'air'
+  ]
+  if (ignored.includes(item.name)) return false
+  const name = getItemDisplayName(item)
+  if (!name) return false
+  return true
+}
+
+function sendGuiToWeb(window) {
+  currentGuiItems = window.slots.map((item, index) => {
+    if (!item) {
+      return { slot: index, empty: true, name: '', itemName: '', completed: false, navigation: false }
+    }
+    return {
+      slot: index,
+      empty: false,
+      name: getItemDisplayName(item) || item.name,
+      itemName: item.name,
+      completed: hasEnchantGlint(item),
+      navigation: isNavigationItem(item)
+    }
+  })
+  io.emit('gui', currentGuiItems)
+}
+
+function refreshTasksList(delay = 700) {
+  clearTimeout(refreshTasksTimer)
+  refreshTasksTimer = setTimeout(() => {
+    if (!bot || !bot.entity) return
+    if (!bot.currentWindow) return
+    sendGuiToWeb(bot.currentWindow)
+    if (taskSelectMode) {
+      printTasksFromWindow(bot.currentWindow)
+    }
+  }, delay)
+}
+
+function printTasksFromWindow(window) {
+  const tasks = []
+  for (const item of window.slots) {
+    if (!isTaskItem(item)) continue
+    const name = getItemDisplayName(item)
+    const completed = hasEnchantGlint(item)
+    const navigation = isNavigationItem(item)
+    tasks.push({ name, completed, navigation, slot: item.slot, itemName: item.name })
+  }
+  lastTasks = tasks
+  taskSelectMode = true
+  if (tasks.length === 0) {
+    console.log('Nie znaleziono zadań w GUI.')
+    return
+  }
+  const realTasks = tasks.filter(t => !t.navigation)
+  const done = realTasks.filter(t => t.completed).length
+  console.log('')
+  console.log('================ ZADANIA ================')
+  tasks.forEach((task, index) => {
+    if (task.navigation) {
+      console.log(`${index + 1}. ➡️ ${task.name}`)
+    } else {
+      const icon = task.completed ? '✅' : '❌'
+      console.log(`${index + 1}. ${icon} ${task.name}`)
+    }
+  })
+  console.log('-----------------------------------------')
+  console.log(`Ukończono: ${done}/${realTasks.length}`)
+  console.log('')
+  console.log('Wpisz numer zadania albo kliknij slot w przeglądarce.')
+  console.log('Panel: http://localhost:3000')
+  console.log('=========================================')
+  console.log('')
+}
+
+async function clickTaskByNumber(number) {
+  if (!taskSelectMode || lastTasks.length === 0) {
+    console.log('Najpierw wpisz /zadania.')
+    return
+  }
+  if (number === 0) {
+    taskSelectMode = false
+    lastTasks = []
+    console.log('Anulowano wybór zadania.')
+    return
+  }
+  if (number < 1 || number > lastTasks.length) {
+    console.log(`Nie ma takiego zadania. Wybierz numer od 1 do ${lastTasks.length}.`)
+    return
+  }
+  if (!bot.currentWindow) {
+    console.log('GUI zadań nie jest otwarte. Wpisz ponownie /zadania.')
+    taskSelectMode = false
+    return
+  }
+  const task = lastTasks[number - 1]
+  console.log(`Klikam ${number}: ${task.name} | slot ${task.slot}`)
+  await bot.clickWindow(task.slot, 0, 0)
+  refreshTasksList(900)
+}
+
+function scheduleReconnect(reason = 'rozłączono') {
+  console.log(`[RECONNECT] Powód: ${reason}`)
+  stopSpinning()
+  if (reconnectTimer) return
+  reconnecting = true
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    console.log('[RECONNECT] Próba ponownego połączenia...')
+    createMyBot()
+  }, RECONNECT_DELAY)
+}
+
+async function safeClick(targetBot, slotId, count) {
+  for (let i = 0; i < count; i++) {
+    if (!targetBot || !targetBot.entity) {
+      console.log('Bot rozłączony podczas klikania.')
+      return
+    }
+    console.log(`Klikam slot ${slotId} (${i + 1}/${count})...`)
+    await targetBot.clickWindow(slotId, 0, 0)
+    await new Promise(r => setTimeout(r, 800))
+  }
+}
+
+// MASZYNA STANÓW - SYMULACJA CZASU KOPANIA DLA ANTY-CHEATA
+async function stableMiningExecution() {
+  if (!isSpinning || !bot || !bot.entity || !bot._client) return
+
+  if (isMiningBlock) {
+    setTimeout(stableMiningExecution, 50)
+    return
+  }
+
+  try {
+    if (bot.quickBarSlot !== 0) {
+      bot.setQuickBarSlot(0)
+    }
+
+    const pos = bot.entity.position.floored()
+
+    const offsets = [
+      { x: 1, y: 1, z: 0 },
+      { x: -1, y: 1, z: 0 },
+      { x: 0, y: 1, z: 1 },
+      { x: 0, y: 1, z: -1 }
+    ]
+
+    const targetOffset = offsets[currentBlockIndex]
+    const blockPos = pos.offset(targetOffset.x, targetOffset.y, targetOffset.z)
+    const targetBlock = bot.blockAt(blockPos)
+
+    if (targetBlock && targetBlock.name !== 'air' && targetBlock.name !== 'water' && targetBlock.name !== 'lava') {
+      isMiningBlock = true
+
+      // 1. Celowanie w środek bloku
+      await bot.lookAt(targetBlock.position.offset(0.5, 0.5, 0.5), true)
+      await new Promise(resolve => setTimeout(resolve, 50))
+
+      // 2. Pierwsze machnięcie ręką
+      bot.swingArm('mainhand')
+
+      // 3. Pakiet START
+      bot._client.write('block_dig', {
+        status: 0, 
+        location: blockPos,
+        face: 1,
+        sequence: 0
+      })
+
+      // 4. Czas oczekiwania na zniszczenie bloku (w milisekundach)
+      // Zmień na wyższą (np. 350), jeśli anty-cheat dalej blokuje niszczenie.
+      const miningDelay = 250 
+      await new Promise(resolve => setTimeout(resolve, miningDelay))
+
+      // 5. Drugie machnięcie tuż przed rozbiciem bloku
+      bot.swingArm('mainhand')
+
+      // 6. Pakiet STOP (Rozbicie bloku)
+      bot._client.write('block_dig', {
+        status: 2,
+        location: blockPos,
+        face: 1,
+        sequence: 0
+      })
+
+      await new Promise(resolve => setTimeout(resolve, 50))
+      isMiningBlock = false
+    }
+
+    if (!isMiningBlock) {
+      currentBlockIndex = (currentBlockIndex + 1) % offsets.length
+    }
+
+  } catch (err) {
+    isMiningBlock = false
+  }
+
+  setTimeout(stableMiningExecution, 40)
+}
+
+function startSpinning() {
+  if (isSpinning) return
+  isSpinning = true
+  currentBlockIndex = 0
+  isMiningBlock = false
+  console.log('[STABLE-DIG] Uruchomiono precyzyjne kopanie pakietowe stoniarek.')
+  stableMiningExecution()
+}
+
+function stopSpinning() {
+  if (!isSpinning) return
+  isSpinning = false
+  isMiningBlock = false
+  console.log('[STABLE-DIG] Zatrzymano mechanizm kopania.')
+}
+
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8">
+  <title>Panel GUI Bota</title>
+  <style>
+    body { background: #111; color: white; font-family: Arial, sans-serif; padding: 20px; }
+    h1 { margin-bottom: 5px; }
+    .info { color: #aaa; margin-bottom: 20px; }
+    .grid { display: grid; grid-template-columns: repeat(9, 82px); gap: 6px; }
+    .slot { width: 82px; height: 82px; background: #333; border: 2px solid #666; color: white; font-size: 10px; cursor: pointer; overflow: hidden; padding: 4px; white-space: pre-wrap; }
+    .slot:hover { background: #555; border-color: #aaa; }
+    .empty { background: #1b1b1b; border-color: #333; cursor: default; }
+    .done { border-color: #00ff66; box-shadow: 0 0 10px #00ff66; }
+    .nav { border-color: #4da3ff; box-shadow: 0 0 10px #4da3ff; }
+    .slot-num { color: #aaa; font-size: 9px; }
+  </style>
+</head>
+<body>
+  <h1>Panel GUI Bota</h1>
+  <div class="info">W terminalu wpisz <b>/zadania</b>, potem klikaj sloty tutaj.</div>
+  <div id="gui" class="grid"></div>
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io()
+    const gui = document.getElementById('gui')
+    socket.on('gui', (items) => {
+      gui.innerHTML = ''
+      for (const item of items) {
+        const btn = document.createElement('button')
+        btn.className = 'slot'
+        if (!item || item.empty) {
+          btn.className += ' empty'
+          btn.disabled = true
+          btn.innerHTML = '<span class="slot-num">slot ' + (item ? item.slot : '?') + '</span>'
+        } else {
+          if (item.completed) btn.className += ' done'
+          if (item.navigation) btn.className += ' nav'
+          btn.innerText = item.name + '\\nslot ' + item.slot + '\\n' + item.itemName
+          btn.onclick = () => { socket.emit('clickSlot', item.slot) }
+        }
+        gui.appendChild(btn)
+      }
+    })
+  </script>
+</body>
+</html>
+  `)
+})
+
+io.on('connection', (socket) => {
+  socket.emit('gui', currentGuiItems)
+  socket.on('clickSlot', async (slot) => {
+    if (!bot || !bot.entity) return
+    if (!bot.currentWindow) {
+      console.log('[WEB] Nie ma otwartego GUI.')
+      return
+    }
+    try {
+      await bot.clickWindow(Number(slot), 0, 0)
+      refreshTasksList(900)
+    } catch (err) {
+      console.error('[WEB] Błąd kliknięcia:', err.message)
+    }
+  })
+})
+
+server.listen(3000, () => {
+  console.log('[WEB] Panel działa: http://localhost:3000')
+})
+
+async function dropInventory() {
+  if (!bot || !bot.entity) {
+    console.log('[DROP] Bot nie jest połączony.')
+    return
+  }
+  const items = bot.inventory.items()
+  if (items.length === 0) {
+    console.log('[DROP] Ekwipunek jest pusty.')
+    return
+  }
+  console.log(`[DROP] Wyrzucam ${items.length} stacków...`)
+  for (const item of items) {
+    try {
+      console.log(`[DROP] ${item.displayName} x${item.count}`)
+      await bot.tossStack(item)
+      await new Promise(resolve => setTimeout(resolve, 300))
+    } catch (err) {
+      console.log(`[DROP] Nie udało się wyrzucić ${item.displayName}: ${err.message}`)
+    }
+  }
+  console.log('[DROP] Gotowe.')
+}
+
+function createMyBot() {
+  if (bot && bot.entity) {
+    console.log('[BOT] Bot już jest połączony.')
+    return
+  }
+  isProcessing = false
+  waitingForTasksGui = false
+  taskSelectMode = false
+  lastTasks = []
+  try {
+    bot = mineflayer.createBot(botOptions)
+  } catch (err) {
+    console.error('[BOT] Błąd tworzenia bota:', err.message)
+    scheduleReconnect('błąd createBot')
+    return
+  }
+
+  bot.on('inject_allowed', () => {
+    if (bot.registry) {
+      bot.registry.enchantments = []
+      bot.registry.enchantmentsByName = {}
+    }
+  })
+
+  bot.once('spawn', () => {
+    reconnecting = false
+    console.log('[BOT] Połączono i bot wszedł na serwer.')
+    if (bot.registry) {
+      bot.registry.enchantments = []
+      bot.registry.enchantmentsByName = {}
+    }
+  })
+
+  bot.on('message', (msg) => {
+    console.log('[CHAT]', msg.toString())
+  })
+
+  bot.on('windowOpen', async (window) => {
+    if (!bot || !bot.entity) return
+    sendGuiToWeb(window)
+    const title = cleanText(window.title || '').toLowerCase()
+    if (
+      waitingForTasksGui ||
+      taskSelectMode ||
+      title.includes('zadań') ||
+      title.includes('zadania') ||
+      title.includes('wyzwań') ||
+      title.includes('wyzwania') ||
+      title.includes('menu')
+    ) {
+      waitingForTasksGui = false
+      printTasksFromWindow(window)
+      return
+    }
+    if (isProcessing) return
+    console.log('--- DEBUG OKNO ---')
+    window.slots.forEach((item, index) => {
+      if (item) console.log(`Slot ${index}: ${item.name}`)
+    })
+    const bucket = window.slots.find(item => item && item.name === 'bucket')
+    if (bucket) {
+      isProcessing = true
+      try {
+        setTimeout(async () => {
+          if (!bot || !bot.entity) return
+          await bot.clickWindow(bucket.slot, 0, 0)
+          setTimeout(() => {
+            if (!bot || !bot.entity) return
+            bot.chat('/is')
+            setTimeout(() => {
+              if (!bot || !bot.entity) return
+              bot.chat('')
+              isProcessing = false
+            }, 3000)
+          }, 4000)
+        }, 1500)
+      } catch (err) {
+        console.error('[WINDOW] Błąd:', err.message)
+        isProcessing = false
+      }
+    }
+  })
+  bot.on('windowUpdate', () => {
+    if (!bot || !bot.entity) return
+    if (!bot.currentWindow) return
+    sendGuiToWeb(bot.currentWindow)
+    if (taskSelectMode) {
+      refreshTasksList(700)
+    }
+  })
+  bot.on('windowClose', () => {
+    taskSelectMode = false
+    lastTasks = []
+    clearTimeout(refreshTasksTimer)
+    currentGuiItems = []
+    io.emit('gui', currentGuiItems)
+  })
+  bot.once('message', function loginHandler(msg) {
+    if (!bot || !bot.entity) return
+    if (msg.toString().includes('/login')) {
+      bot.chat('/login chuj123')
+      setTimeout(() => {
+        if (!bot || !bot.entity) return
+        bot.setQuickBarSlot(0)
+        bot.activateItem()
+      }, 3000)
+    } else {
+      bot.once('message', loginHandler)
+    }
+  })
+  bot.on('kicked', (reason) => {
+    console.log('[BOT] Wyrzucono:', reason)
+    scheduleReconnect('kicked')
+  })
+  bot.on('end', () => {
+    console.log('[BOT] Rozłączono.')
+    bot = null
+    scheduleReconnect('end')
+  })
+  bot.on('error', (err) => {
+    console.error('[BOT] Błąd:', err.message)
+    scheduleReconnect('error')
+  })
+}
+
+rl.on('line', async (line) => {
+  const trimmed = line.trim()
+  const args = trimmed.split(' ')
+  const cmd = args[0]
+  if (!bot || !bot.entity) {
+    console.log('Bot nie jest połączony!')
+    scheduleReconnect('komenda podczas rozłączenia')
+    return
+  }
+  if (taskSelectMode && /^\d+$/.test(trimmed)) {
+    await clickTaskByNumber(parseInt(trimmed))
+    return
+  }
+  if (cmd === 'drop') {
+    await dropInventory()
+  } else if (cmd === 'klik') {
+    await bot.clickWindow(parseInt(args[1]), 0, 0)
+  } else if (cmd === 'spam') {
+    await safeClick(bot, parseInt(args[1]), parseInt(args[2]))
+  } else if (cmd === 'chat') {
+    bot.chat(args.slice(1).join(' '))
+  } else if (cmd === 'wejdz') {
+    bot.setQuickBarSlot(0)
+    bot.activateItem()
+  } else if (trimmed === '/zadania') {
+    waitingForTasksGui = true
+    bot.chat('/zadania')
+  } else if (trimmed === '/k') {
+    if (isSpinning) {
+      stopSpinning()
+    } else {
+      startSpinning()
+    }
+  } else if (cmd.length > 0) {
+    bot.chat(trimmed)
+  }
+})
+
+process.on('uncaughtException', (err) => {
+  console.error('[CRASH] uncaughtException:', err.message)
+  scheduleReconnect('uncaughtException')
+})
+
+process.on('unhandledRejection', (err) => {
+  console.error('[CRASH] unhandledRejection:', err?.message || err)
+  scheduleReconnect('unhandledRejection')
+})
+
+createMyBot()
